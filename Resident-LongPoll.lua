@@ -14,7 +14,9 @@
     - Output states e.g. cctv_output (String)
 --]]
 
-local inception = require("user.inception")
+-- require() returns the module (inception.lua 1.1.1 and later). The global is also set, so fall back to it if an older copy is deployed.
+local loaded = require("user.inception")
+local inception = (type(loaded) == "table" and loaded) or _G.inception
 
 -- =============================================================================
 -- CONFIGURATION
@@ -50,4 +52,8 @@ local config = {
 }
 
 -- Execute single long-poll cycle
+if type(inception) ~= "table" then
+  log("INCEPTION: library did not load (user.inception returned " .. tostring(loaded) .. ") - check the library script name and its errors.")
+  return
+end
 inception.Resident_Poll(config)

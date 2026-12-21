@@ -1,9 +1,12 @@
 -- =============================================================================
 -- inception.lua
--- VERSION: 1.1.0 (2026-12-21)
+-- VERSION: 1.1.1 (2026-12-22)
 -- Integrates the Inner Range Inception alarm system with C-Bus.
 --
 -- CHANGELOG:
+--   v1.1.1 (2026-12-22): FIX: the file now ends with "return A". Without it require() returns true, and a resident script that does
+--                        local inception = require("user.inception") failed with "attempt to index local 'inception' (a boolean value)".
+--                        The global "inception" is still set, so the older require-then-global style keeps working.
 --   v1.1.0 (2026-12-21): (1) Control_Area accepts a user PIN (opts.pin): Inception checks it and runs the activity as that user
 --                        (ExecuteAsOtherUser / OtherUserPIN in the REST API), so no code needs to be stored on the controller.
 --                        (2) A request that carries a PIN is never written to the log, even in debug mode.
@@ -1023,3 +1026,8 @@ function A.Resident_Poll(config)
     debuglog("INCEPTION: unhandled response ID: " .. responseId, dbg)
   end
 end
+
+-- Return the module as well as registering the global, so BOTH styles work:
+--   local inception = require("user.inception")    -- uses the returned table
+--   require("user.inception"); inception.Resident_Poll()   -- uses the global
+return A

@@ -3,6 +3,11 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-22
+### Fixed
+- `inception.lua` now ends with `return A`. Without it `require("user.inception")` returns `true`, so a resident script written as `local inception = require("user.inception")` stopped with "attempt to index local 'inception' (a boolean value)". The global `inception` is still set, so the older `require(...)` then `inception.Resident_Poll()` style also works.
+- `Resident-LongPoll.lua` uses the returned module, falls back to the global, and logs a clear message instead of failing if the library did not load.
+
 ## [1.1.0] - 2026-12-21
 ### Added
 - `Control_Area(id, type, opts)`: `opts.pin` runs the activity as the Inception user who owns that PIN (`ExecuteAsOtherUser` / `OtherUserPIN`). Inception checks the PIN, so no code is stored on the controller. Also `opts.sealCheck`, `opts.isolateIssues`, `opts.exitDelay`.

@@ -10,7 +10,7 @@ No cloud connection is required.
 
 | File | Purpose |
 |---|---|
-| `inception.lua` | User Library — load as `user.inception` |
+| `inception.lua` | User Library — load as `user.inception` (returns the module and also sets the global `inception`) |
 | `Resident-LongPoll.lua` | Resident script — holds the configuration and runs one long-poll cycle |
 | `script_event_keypad.lua` | Event script (draft) — a keypad for a dashboard page: collects digits and passes them to Inception as a PIN |
 
