@@ -1,6 +1,19 @@
 -- =============================================================================
 -- inception.lua
+-- VERSION: 1.1.0 (2026-12-21)
 -- Integrates the Inner Range Inception alarm system with C-Bus.
+--
+-- CHANGELOG:
+--   v1.1.0 (2026-12-21): (1) Control_Area accepts a user PIN (opts.pin): Inception checks it and runs the activity as that user
+--                        (ExecuteAsOtherUser / OtherUserPIN in the REST API), so no code needs to be stored on the controller.
+--                        (2) A request that carries a PIN is never written to the log, even in debug mode.
+--                        (3) A rejected control request (bad PIN, no permission) no longer starts the offline backoff, so a wrong
+--                        PIN cannot stop state monitoring. Only network errors and 5xx responses back off.
+--                        (4) Pending arm / disarm activities expire after PENDING_ACTIVITY_TTL seconds, so a lost progress
+--                        message cannot leave a subscription in every poll.
+--                        (5) Debug logging accepts 1 as well as true.
+--                        (6) Control_Area reads back the result: it returns ok, message and activity id as a second value.
+--   v1.0.0 (2026-11-06): First documented release.
 --
 -- FEATURES:
 --   - Long-poll state monitoring for areas, doors, inputs/zones and outputs
@@ -87,6 +100,9 @@ local DEFAULT_ALARM_DETAIL_PARAM = "alarmstate_detail"
 -- Review event categories to subscribe to via LiveReviewEvents.
 -- Accepted values: "System", "Audit", "Access", "Security", "Hardware"
 local REVIEW_CATEGORIES = "Security,Access"
+
+-- Seconds after which an arm / disarm activity that has received no final result is dropped from the poll subscriptions.
+local PENDING_ACTIVITY_TTL = 300
 
 -- Backoff delays (seconds) applied after consecutive failed requests.
 -- Indexed by failure count; the last entry is reused for all further failures.
@@ -226,7 +242,7 @@ local function isDebuggingEnabled(network, debug_param, explicit_debug)
   if debug_param and type(debug_param) == "string" and #debug_param > 0 then
     local net = network or DEFAULT_CBUS_NETWORK
     local ok, val = pcall(GetUserParam, net, debug_param)
-    return ok and val == true
+    return ok and (val == true or val == 1 or val == "1")
   end
   return false
 end
@@ -374,7 +390,7 @@ end
 -- Returns the raw response body string on success.
 -- Returns nil on HTTP error (triggers backoff) or empty body (normal long-poll
 -- timeout — not treated as a failure).
-function A.Inception_Post(payload, endpoint, dbg, api_root_override, token_override)
+function A.Inception_Post(payload, endpoint, dbg, api_root_override, token_override, private)
   local http = require("socket.http")
   http.TIMEOUT = HTTP_TIMEOUT_LONGPOLL
 
@@ -397,15 +413,25 @@ function A.Inception_Post(payload, endpoint, dbg, api_root_override, token_overr
     body = payload,
   }
 
-  debuglog("INCEPTION POST /" .. endpoint
-    .. "\n  code:   " .. tostring(code)
-    .. "\n  status: " .. tostring(status)
-    .. "\n  body:   " .. tostring(body), dbg)
+  -- A request flagged private carries a PIN: never write it, or its response, to the log.
+  if private then
+    debuglog("INCEPTION POST /" .. endpoint .. " (private request, body not logged) code: " .. tostring(code), dbg)
+  else
+    debuglog("INCEPTION POST /" .. endpoint
+      .. "\n  code:   " .. tostring(code)
+      .. "\n  status: " .. tostring(status)
+      .. "\n  body:   " .. tostring(body), dbg)
+  end
 
   if code ~= 200 then
     log("INCEPTION: POST error " .. tostring(code)
-        .. " on " .. endpoint .. " – " .. tostring(body))
-    _recordFailure()
+        .. " on " .. endpoint .. (private and "" or (" – " .. tostring(body))))
+    -- A 4xx on a control request means Inception answered and refused it (bad PIN, no permission): it is online, so do not back off.
+    -- Network failures (code is a string or nil) and 5xx responses still back off.
+    local refused = type(code) == "number" and code >= 400 and code < 500 and endpoint ~= "monitor-updates"
+    if not refused then
+      _recordFailure()
+    end
     return nil
   elseif isempty(body) then
     -- An empty body on monitor-updates means no events arrived in 60 s — normal.
@@ -697,33 +723,59 @@ end
 -- Arms or disarms an alarm area and registers the activity for progress monitoring.
 -- id     : area GUID — use inception.GetEntityId("area", "House")
 -- C_type : "Disarm", "Arm", "ArmStay", or "ArmSleep"
-function A.Control_Area(id, C_type, config_override)
+-- opts   : (optional) table
+--            pin      = "1234"   run the activity as the Inception user who owns this PIN. Inception checks the PIN itself:
+--                                a wrong PIN makes the activity fail, and the PIN is never logged or stored here.
+--            sealCheck, isolateIssues, exitDelay = true/false   (exitDelay defaults to true)
+-- config_override : (optional) per-call config (cbus_network, debug_param, debug, api_url, api_token, cbus_params)
+-- Returns: response table (or nil), then ok (true / false), message, activityId.
+--   ok is true when Inception ACCEPTED the request; the final arm result arrives later through the poll and is written to
+--   alarmstate_detail.
+function A.Control_Area(id, C_type, opts, config_override)
   if not id then
     log("INCEPTION: Control_Area called with nil id – ignoring.")
-    return nil
+    return nil, false, "no area id"
   end
   if not C_type then
     log("INCEPTION: Control_Area called with nil C_type – ignoring.")
-    return nil
+    return nil, false, "no control type"
   end
+
+  -- Backwards compatible: Control_Area(id, type, config_table) used to take the config as the third argument. A table with any of
+  -- these keys is still treated as config; a pin / options table is not.
+  if type(opts) == "table" and config_override == nil and (opts.cbus_network or opts.debug_param or opts.debug ~= nil
+      or opts.api_url or opts.api_token or opts.cbus_params) and not (opts.pin or opts.sealCheck or opts.isolateIssues or opts.exitDelay ~= nil) then
+    config_override, opts = opts, nil
+  end
+  opts = opts or {}
 
   local cfg = config_override or {}
   local CBUS_NETWORK = cfg.cbus_network or DEFAULT_CBUS_NETWORK
   local dbg = isDebuggingEnabled(CBUS_NETWORK, cfg.debug_param, cfg.debug)
   local detail_param = getParamName(cfg, "alarmstate_detail")
 
-  local json    = require("json")
-  local payload = json.encode({
+  local body_tbl = {
     Type            = "ControlArea",
     AreaControlType = C_type,
     Entity          = id,
-    ExitDelay       = true,
-  })
+    ExitDelay       = opts.exitDelay ~= false,
+  }
+  if opts.sealCheck then body_tbl.SealCheck = true end
+  if opts.isolateIssues then body_tbl.TemporarilyIsolateIssues = true end
+  local hasPin = opts.pin ~= nil and tostring(opts.pin) ~= ""
+  if hasPin then
+    body_tbl.ExecuteAsOtherUser = true
+    body_tbl.OtherUserPIN       = tostring(opts.pin)
+  end
 
-  local body = A.Inception_Post(payload, "control/area/" .. id .. "/activity", dbg, cfg.api_url, cfg.api_token)
+  local json = require("json")
+  local body = A.Inception_Post(json.encode(body_tbl), "control/area/" .. id .. "/activity", dbg, cfg.api_url, cfg.api_token, hasPin)
+  body_tbl.OtherUserPIN = nil     -- the PIN lives only in the request that was just sent
   if not body then
-    log("INCEPTION: Control_Area – " .. tostring(C_type) .. " – no response")
-    return nil
+    local msg = hasPin and "refused or no response (check the PIN and the API user's permissions)" or "no response"
+    log("INCEPTION: Control_Area – " .. tostring(C_type) .. " – " .. msg)
+    safeSetUserParam(CBUS_NETWORK, detail_param, "Failed: " .. msg, dbg)
+    return nil, false, msg
   end
 
   -- Decode the ActivityResponse to get the result and the new activity ID.
@@ -731,7 +783,7 @@ function A.Control_Area(id, C_type, config_override)
   local response = json.pdecode(body)
   if not response then
     log("INCEPTION: Control_Area – could not decode response")
-    return nil
+    return nil, false, "could not decode response"
   end
 
   local result  = response["Response"] and response["Response"]["Result"]  or "Unknown"
@@ -743,16 +795,14 @@ function A.Control_Area(id, C_type, config_override)
         .. (actId and (" (activity: " .. actId .. ")") or ""))
     -- Register for progress monitoring so arm success/failure is fed back to C-Bus.
     if actId then
-      _pendingActivities[actId] = { label = C_type }
+      _pendingActivities[actId] = { label = C_type, since = os.time() }
     end
-  else
-    log("INCEPTION: Control_Area – " .. tostring(C_type)
-        .. " – FAILED: " .. message)
-    safeSetUserParam(CBUS_NETWORK, detail_param,
-                     "Failed: " .. message, dbg)
+    return response, true, message, actId
   end
 
-  return response
+  log("INCEPTION: Control_Area – " .. tostring(C_type) .. " – FAILED: " .. message)
+  safeSetUserParam(CBUS_NETWORK, detail_param, "Failed: " .. message, dbg)
+  return response, false, message
 end
 
 -- Controls a door.
@@ -923,7 +973,14 @@ function A.Resident_Poll(config)
     },
   }
 
-  -- Activity progress — one subscription per pending arm/disarm activity.
+  -- Activity progress — one subscription per pending arm/disarm activity. An activity that has had no final result for
+  -- PENDING_ACTIVITY_TTL seconds is dropped, so a lost progress message cannot add a subscription to every poll forever.
+  for actId, info in pairs(_pendingActivities) do
+    if info.since and os.time() - info.since > PENDING_ACTIVITY_TTL then
+      log("INCEPTION: activity " .. info.label .. " (" .. actId .. ") expired with no final result – dropping.")
+      _pendingActivities[actId] = nil
+    end
+  end
   for actId, info in pairs(_pendingActivities) do
     subscriptions[#subscriptions + 1] = {
       ID          = "CBUS-Activity-" .. actId,

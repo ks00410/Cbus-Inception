@@ -12,6 +12,7 @@ No cloud connection is required.
 |---|---|
 | `inception.lua` | User Library — load as `user.inception` |
 | `Resident-LongPoll.lua` | Resident script — holds the configuration and runs one long-poll cycle |
+| `script_event_keypad.lua` | Event script (draft) — a keypad for a dashboard page: collects digits and passes them to Inception as a PIN |
 
 ## Features
 
@@ -119,12 +120,26 @@ inception.Control_Output(inception.GetEntityId("output", "CCTV"), "On")
 
 | Function | Control types |
 |---|---|
-| `Control_Area(id, type)` | `Arm`, `ArmStay`, `ArmSleep`, `Disarm` |
+| `Control_Area(id, type, opts)` | `Arm`, `ArmStay`, `ArmSleep`, `Disarm` |
 | `Control_Door(id, type, timeSecs)` | `Lock`, `Unlock`, `Open`, `TimedUnlock`, `Lockout`, `Reinstate`, `ToggleLock`, `MuteHeldResponse`, `CancelAccessRequests` |
 | `Control_Output(id, type, timeSecs)` | `On`, `Off`, `Toggle`, `Pulse` |
 
 `GetEntityId` only works after the resident script has completed discovery.
 If you rename or add entities in Inception, call `inception.ResetDiscovery()` to rediscover on the next poll.
+
+### Arming with a PIN
+
+`Control_Area` takes an optional `opts` table. With `pin`, Inception runs the activity as the user who owns that PIN (the REST API's
+`ExecuteAsOtherUser` and `OtherUserPIN`), so the controller never holds a code:
+
+```lua
+local resp, accepted, message = inception.Control_Area(inception.GetEntityId("area", "House"), "Disarm", { pin = "1234" })
+```
+
+It returns the response, then `accepted` (true when Inception took the request), a message and the activity id. A wrong PIN makes the
+request fail and nothing changes. Other options: `sealCheck`, `isolateIssues`, `exitDelay` (default true). The PIN is never written to
+the log, even with debug on. The final arm result still arrives later through the poll and goes to `alarmstate_detail`.
+`script_event_keypad.lua` shows a keypad built on this.
 
 Each control function takes an optional `config_override` table as its last argument, with the same
 connection keys as `config` (`cbus_network`, `debug_param`, `debug`, `api_url`, `api_token`).
@@ -143,4 +158,6 @@ connection keys as `config` (`cbus_network`, `debug_param`, `debug`, `api_url`, 
 - **Entity names must match exactly.** A name that Inception does not recognise is logged as a warning at startup and then ignored.
 - **API user permissions.** The startup log lists every entity visible to the API user. If one is missing, check the user's permissions in Inception.
 - **Timeouts.** Normal requests time out after 10 seconds. The long-poll request waits up to 61 seconds.
+- **Rejected requests do not take the integration offline.** A 4xx answer to a control request (bad PIN, no permission) is logged and recorded in `alarmstate_detail`, but does not start the backoff. Network errors and 5xx responses still do.
+- **Lost progress messages expire.** An arm or disarm activity with no final result after 300 seconds is dropped from the poll.
 - **Arm results are asynchronous.** `Control_Area` returns when Inception accepts the request. The final result arrives through the long-poll and is written to `alarmstate_detail`.

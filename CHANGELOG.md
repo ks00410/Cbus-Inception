@@ -3,6 +3,23 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-21
+### Added
+- `Control_Area(id, type, opts)`: `opts.pin` runs the activity as the Inception user who owns that PIN (`ExecuteAsOtherUser` / `OtherUserPIN`). Inception checks the PIN, so no code is stored on the controller. Also `opts.sealCheck`, `opts.isolateIssues`, `opts.exitDelay`.
+- `Control_Area` now also returns `accepted`, a message and the activity id after the response.
+- `script_event_keypad.lua` (draft): a dashboard keypad that collects digits on a lighting group and passes them to Inception as a PIN.
+- `inception.lua` carries a version header and changelog.
+
+### Changed
+- A request that carries a PIN is never written to the log, even with debug on (the request, the response and the error text).
+- A rejected control request (HTTP 4xx other than the monitor poll) no longer starts the offline backoff, so a wrong PIN cannot stop state monitoring. Network errors and 5xx still back off.
+- Arm and disarm activities with no final result expire after 300 seconds, so a lost progress message no longer adds a subscription to every poll.
+- Debug logging also accepts `1` (a C-Bus boolean user parameter).
+
+### Compatibility
+- `Control_Area(id, type, config_table)` (config as the third argument) still works.
+- Tested offline only: a Lua harness with stubbed controller globals and a fake HTTP layer, against both the old and new library. Not run against a real Inception system.
+
 ## [1.0.0] - 2026-11-06
 ### Added
 - `README.md` covering setup, secrets, C-Bus user parameters, configuration, control functions and the endpoints used.
