@@ -1,9 +1,12 @@
 -- =============================================================================
 -- inception.lua
--- VERSION: 1.1.1 (2026-12-22)
+-- VERSION: 1.1.2 (2026-12-22)
 -- Integrates the Inner Range Inception alarm system with C-Bus.
 --
 -- CHANGELOG:
+--   v1.1.2 (2026-12-22): FIX: "GET error 404 on api/v1/system-info". API_ROOT already ends in /api/v1, so the startup call asked for
+--                        .../api/v1/api/v1/system-info. It is now "system-info", like the other endpoints. Cosmetic: the system name and serial
+--                        were never logged, but monitoring was not affected.
 --   v1.1.1 (2026-12-22): FIX: the file now ends with "return A". Without it require() returns true, and a resident script that does
 --                        local inception = require("user.inception") failed with "attempt to index local 'inception' (a boolean value)".
 --                        The global "inception" is still set, so the older require-then-global style keeps working.
@@ -467,7 +470,7 @@ local function _discoverEntities(cfg_obj, cbus_net, dbg)
   -- ── System info ─────────────────────────────────────────────────────────────
   -- Log the system name and serial number so it is easy to confirm which
   -- Inception controller the script is connected to.
-  local sysinfo = Inception_Get("api/v1/system-info", api_root_override, token_override)
+  local sysinfo = Inception_Get("system-info", api_root_override, token_override)
   if sysinfo then
     log("INCEPTION: connected to '" .. tostring(sysinfo["SystemName"])
         .. "' [S/N: " .. tostring(sysinfo["SerialNumber"]) .. "]")

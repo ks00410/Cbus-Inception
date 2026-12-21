@@ -148,7 +148,7 @@ connection keys as `config` (`cbus_network`, `debug_param`, `debug`, `api_url`, 
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/v1/system-info` | System name and serial number, at startup |
+| `GET {API_ROOT}/system-info` | System name and serial number, at startup (`API_ROOT` already ends in `/api/v1`) |
 | `GET /control/{area,door,input,output}/summary` | Entity discovery and initial state |
 | `POST /monitor-updates` | Long-poll subscription |
 | `POST /control/{area,door,output}/{id}/activity` | Arm/disarm and door and output control |

@@ -3,6 +3,10 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-22
+### Fixed
+- `GET error 404 on api/v1/system-info` at startup. `API_ROOT` already ends in `/api/v1`, and the library added `api/v1/` again, so the request went to `/api/v1/api/v1/system-info`. The call is now `system-info`, like the other endpoints. The system name and serial number are logged at startup again. Monitoring was never affected: the 404 only cost that one log line.
+
 ## [1.1.1] - 2026-12-22
 ### Fixed
 - `inception.lua` now ends with `return A`. Without it `require("user.inception")` returns `true`, so a resident script written as `local inception = require("user.inception")` stopped with "attempt to index local 'inception' (a boolean value)". The global `inception` is still set, so the older `require(...)` then `inception.Resident_Poll()` style also works.
