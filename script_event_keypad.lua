@@ -1,11 +1,12 @@
 -- =============================================================================
 -- SCRIPT: script_event_keypad.lua
--- VERSION: 0.2.0 DRAFT (2026-12-21)
+-- VERSION: 0.3.0 DRAFT (2026-12-22)
 -- STATUS: NOT INSTALLED, never run against the real alarm. Test it only with the owner present: a wrong PIN first, then arm and disarm.
--- DESCRIPTION: Event script behind the dashboard's Security keypad. The page's buttons are lighting presets on ONE group address
---              (GA 121, "LVR04 - NOT USED"), the "keypress mailbox" technique from
+-- DESCRIPTION: Event script behind the dashboard's Security keypad. The page's buttons write a code to ONE User Parameter, the number
+--              keypad_key (tag 6006), a virtual mailbox with no hardware behind it (it replaces lighting group 121, a real relay
+--              channel next to the door locks). This is the "keypress mailbox" technique from
 --              https://www.cbusforums.com/threads/build-a-string-via-the-visualisation.11014/ : each press writes a level, this script
---              reads it, builds the entered digits in storage and writes the level RESET_LEVEL back so the same key can be pressed twice.
+--              reads it, builds the entered digits in storage and writes RESET_LEVEL back so the same key can be pressed twice.
 --                level 1..9   digits 1..9           level 10   digit 0
 --                level 11     clear                 level 12   backspace
 --                level 21     arm away              level 22   arm stay
@@ -16,17 +17,20 @@
 --              alarmstate_detail.
 --              The digits live only in this controller's script storage, are cleared as soon as they are used (or after TIMEOUT_S), are
 --              never logged, and the page shows only dots.
--- NEEDS: user_library Inception (inception.lua 1.1.0 or later: Control_Area takes a PIN), a text User Parameter alarm_keypad (tag 6004,
---        shows one dot per digit), and an Inception API user whose profile may arm and disarm.
--- ASSUMPTIONS (to test): GA 121 is free and a preset can write any level to it; the event script fires on every write (the reset to
+-- NEEDS: user_library Inception (inception.lua 1.1.0 or later: Control_Area takes a PIN), the number User Parameter keypad_key (tag 6006) and a
+--        text User Parameter alarm_keypad (tag 6004, shows one dot per digit), and an Inception API user whose profile may arm and disarm.
+-- INSTALL: event script, type "User parameter", object keypad_key (network 0, tag 6006), fires on every write.
+-- ASSUMPTIONS (to test): the event script fires on every write to keypad_key, including a repeat of the same value (the reset to
 --        RESET_LEVEL between presses is what makes a repeated digit fire); `storage` exists in event scripts (the forum thread uses it);
 --        the area is named "House"; Inception accepts ExecuteAsOtherUser for the API user (documented, untested here).
 -- CHANGELOG:
+--   v0.3.0 DRAFT (2026-12-22): Mailbox is the User Parameter keypad_key (tag 6006), not lighting group 121 (a relay channel). Uses
+--                              GetUserParam / SetUserParam in place of the lighting calls.
 --   v0.2.0 DRAFT (2026-12-21): Pass the PIN to Inception instead of checking a code held on the controller (no secret to keep). Needs
 --                              inception.lua 1.1.0. A version check stops the script cleanly with a log line if the library is older.
 --   v0.1.0 DRAFT (2026-12-21): First draft (code held in user.secrets).
 -- =============================================================================
-local GA             = 121        -- keypad mailbox group address, lighting application 56
+local KEY_PARAM      = "keypad_key"   -- the keypad mailbox: a number User Parameter on network 0
 local RESET_LEVEL    = 50         -- written back after every press so the next press is a change
 local PIN_MIN, PIN_MAX = 4, 8     -- digits accepted; Inception decides whether the PIN is valid
 local TIMEOUT_S      = 30         -- digits entered more than this long ago are dropped
@@ -49,13 +53,13 @@ local function clearAll()
   storage.set("kp_pin", nil); storage.set("kp_time", nil); setMask(0)
 end
 
-local level = event.getvalue()
-if level == RESET_LEVEL then return end            -- our own write-back
+local level = tonumber(event.getvalue())
+if level == nil or level == RESET_LEVEL or level == 0 then return end   -- our own write-back (or the idle value)
 
 -- Stop cleanly if the library cannot take a PIN (the old library has no GetEntityId and ignores the options table).
 if not (inception and inception.GetEntityId and inception.Control_Area) then
   log("KEYPAD: the Inception library is missing or too old (needs 1.1.0) - ignoring key press.")
-  SetLightingLevel(GA, RESET_LEVEL, 0)
+  pcall(SetUserParam, 0, KEY_PARAM, RESET_LEVEL)
   return
 end
 
@@ -96,4 +100,4 @@ elseif KIND[level] then
   clearAll()
 end
 
-SetLightingLevel(GA, RESET_LEVEL, 0)               -- ready for the next press (forum technique)
+pcall(SetUserParam, 0, KEY_PARAM, RESET_LEVEL)     -- ready for the next press (forum technique)

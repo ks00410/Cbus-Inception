@@ -3,6 +3,9 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## Keypad script 0.3.0 draft - 2026-12-22
+- `script_event_keypad.lua` takes its key presses from the number User Parameter `keypad_key` (tag 6006) in place of lighting group 121, which is a real relay channel next to the door locks. Install as an event script on that parameter.
+
 ## [1.1.2] - 2026-12-22
 ### Fixed
 - `GET error 404 on api/v1/system-info` at startup. `API_ROOT` already ends in `/api/v1`, and the library added `api/v1/` again, so the request went to `/api/v1/api/v1/system-info`. The call is now `system-info`, like the other endpoints. The system name and serial number are logged at startup again. Monitoring was never affected: the 404 only cost that one log line.
