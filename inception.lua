@@ -1,9 +1,17 @@
 -- =============================================================================
 -- inception.lua
--- VERSION: 1.1.2 (2026-12-22)
+-- VERSION: 1.2.0 (2026-12-30)
 -- Integrates the Inner Range Inception alarm system with C-Bus.
 --
 -- CHANGELOG:
+--   v1.2.0 (2026-12-30): FIX: a poll loop that never waited. The live review monitor kept answering at once with the same event, so
+--                        the resident ran back to back (about 24% of the controller's CPU, and last_alarm_event rewritten every second).
+--                        (1) The newest review event is chosen by its tick time, not by its position in the reply, and the reference
+--                        tokens only move forward. (2) A review reply with nothing newer than the last one is "stale": it writes
+--                        nothing, is logged once, and the review subscription is paused for REVIEW_MUTE_SECS so the poll can block
+--                        again. (3) A reply that comes back in under MIN_CYCLE_SECS is padded to that length, so no server behaviour
+--                        can turn the poll into a busy loop. (4) Area, door, input, output and review text are written only when
+--                        they change (refreshed every 10 minutes). Control functions still always write their result.
 --   v1.1.2 (2026-12-22): FIX: "GET error 404 on api/v1/system-info". API_ROOT already ends in /api/v1, so the startup call asked for
 --                        .../api/v1/api/v1/system-info. It is now "system-info", like the other endpoints. Cosmetic: the system name and serial
 --                        were never logged, but monitoring was not affected.
@@ -109,6 +117,17 @@ local REVIEW_CATEGORIES = "Security,Access"
 
 -- Seconds after which an arm / disarm activity that has received no final result is dropped from the poll subscriptions.
 local PENDING_ACTIVITY_TTL = 300
+
+-- A poll that returns in less than this many seconds is padded to this length. The long-poll normally blocks for up to 60 s,
+-- so a faster reply only happens when something is repeating.
+local MIN_CYCLE_SECS = 1
+
+-- How long the review subscription is left out of the poll after it returns nothing newer than the last event it sent.
+local REVIEW_MUTE_SECS = 30
+
+-- A value written with the change-only helper is written again after this many seconds even if unchanged, so a value that was
+-- cleared or overwritten by something else comes back.
+local REWRITE_AFTER_SECS = 600
 
 -- Backoff delays (seconds) applied after consecutive failed requests.
 -- Indexed by failure count; the last entry is reused for all further failures.
@@ -225,6 +244,18 @@ end
 local _reviewReferenceId   = ""
 local _reviewReferenceTime = ""
 
+-- Review subscription is left out of the poll until this os.time() (see REVIEW_MUTE_SECS), and when the stale reply was last logged.
+local _reviewMuteUntil = 0
+local _staleLoggedAt   = 0
+
+-- Fast-reply diagnostic: how many polls in a row came back in under MIN_CYCLE_SECS, which subscription answered last, and when the
+-- warning was last logged.
+local _fastCount, _lastReplyId, _fastLoggedAt = 0, "none", 0
+
+-- Last value written by the change-only helper, per param, and when.
+local _lastWritten   = {}
+local _lastWrittenAt = {}
+
 -- Tracks pending activity IDs awaiting progress results.
 -- Maps activityId → { label } so progress responses can be labelled in the log.
 local _pendingActivities = {}
@@ -296,6 +327,21 @@ local function getParamName(config, name)
   end
   local pfx = (config and config.param_prefix) or ""
   return pfx .. name
+end
+
+-- Like safeSetUserParam, but skips the write when the value is the same as the last one written here (and was written less than
+-- REWRITE_AFTER_SECS ago). Every SetUserParam is a bus write that is pushed to dashboards, so repeating an unchanged value costs CPU.
+-- Returns true when a write was made.
+local function setIfChanged(network, name, value, debugEnabled)
+  if value == nil or value == "" then return false end
+  local key = tostring(network) .. ":" .. tostring(name)
+  local now = os.time()
+  if _lastWritten[key] == value and now - (_lastWrittenAt[key] or 0) < REWRITE_AFTER_SECS then
+    return false
+  end
+  _lastWritten[key], _lastWrittenAt[key] = value, now
+  safeSetUserParam(network, name, value, debugEnabled)
+  return true
 end
 
 -- =============================================================================
@@ -544,7 +590,7 @@ local function _discoverEntities(cfg_obj, cbus_net, dbg)
           -- Write the current state to C-Bus immediately so params are
           -- populated before the first long-poll response arrives.
           local decoded = decodeBitmask(state, FLAGS[entityType])
-          safeSetUserParam(cbus_net, param_name, decoded, dbg)
+          setIfChanged(cbus_net, param_name, decoded, dbg)
 
           debuglog("INCEPTION: mapped " .. entityType .. " '" .. cfg.name
                    .. "' → " .. param_name
@@ -597,7 +643,7 @@ local function _handleEntityStates(result, cbus_net, dbg)
           local flagSet = FLAGS[entry.type]
           if flagSet then
             local status = decodeBitmask(publicState, flagSet)
-            safeSetUserParam(cbus_net, entry.param, status, dbg)
+            setIfChanged(cbus_net, entry.param, status, dbg)
             debuglog("INCEPTION: " .. entry.param .. " = " .. status, dbg)
           end
           break
@@ -607,21 +653,55 @@ local function _handleEntityStates(result, cbus_net, dbg)
   end
 end
 
+-- Tick counts (18 digits) are larger than a Lua number can hold exactly, so they are kept and compared as text.
+local function tickText(v)
+  if v == nil then return "" end
+  if type(v) == "number" then return string.format("%.0f", v) end
+  return tostring(v)
+end
+
+-- True when tick text a is later than tick text b. Both are plain digit strings; the longer one is the larger number.
+local function tickAfter(a, b)
+  if b == "" then return a ~= "" end
+  if a == "" then return false end
+  if #a ~= #b then return #a > #b end
+  return a > b
+end
+
 -- Handles a LiveReviewEvents response — writes the most recent event description
 -- to REVIEW_EVENT_PARAM and advances the reference tokens for the next request.
+--
+-- The newest event is found by its tick time, not by its position in the reply, and the reference only ever moves forward.
+-- A reply that holds nothing newer than the reference is "stale" (the server answered at once with an event we already have).
+-- It writes nothing, and the review subscription is left out of the poll for REVIEW_MUTE_SECS so the long-poll can block again.
 local function _handleReviewEvents(result, review_param, cbus_net, dbg)
   local events = result["Result"]
-  if not events or #events == 0 then return end
+  if type(events) ~= "table" or #events == 0 then return end
 
-  -- The most recent event is the last entry (events are returned in ascending order).
-  local latest = events[#events]
+  local latest, latestTick = nil, ""
+  for i = 1, #events do
+    local e = events[i]
+    local tick = tickText(e["ReferenceTime"] ~= nil and e["ReferenceTime"] or e["WhenTicks"])
+    if latest == nil or not tickAfter(latestTick, tick) then
+      latest, latestTick = e, tick
+    end
+  end
+
+  if _reviewReferenceTime ~= "" and not tickAfter(latestTick, _reviewReferenceTime) then
+    _reviewMuteUntil = os.time() + REVIEW_MUTE_SECS
+    if os.time() - _staleLoggedAt > REWRITE_AFTER_SECS then
+      _staleLoggedAt = os.time()
+      log("INCEPTION: review monitor returned only events it had already sent – pausing it for "
+          .. REVIEW_MUTE_SECS .. " s. (Logged once per " .. REWRITE_AFTER_SECS .. " s.)")
+    end
+    debuglog("INCEPTION: stale review reply (" .. #events .. " event(s), newest tick " .. latestTick
+             .. ", reference " .. _reviewReferenceTime .. ")", dbg)
+    return
+  end
 
   -- Advance the reference tokens so the next request only returns newer events.
-  -- Guard against tostring(nil) producing "nil" — use raw value checks first.
-  _reviewReferenceId   = latest["Id"]            and tostring(latest["Id"])            or ""
-  _reviewReferenceTime = latest["ReferenceTime"] and tostring(latest["ReferenceTime"])
-                      or latest["WhenTicks"]     and tostring(latest["WhenTicks"])
-                      or ""
+  _reviewReferenceId   = latest["Id"] ~= nil and tostring(latest["Id"]) or ""
+  _reviewReferenceTime = latestTick
 
   -- Build a readable label from description, who, and timestamp.
   local description = tostring(latest["Description"] or "")
@@ -636,7 +716,7 @@ local function _handleReviewEvents(result, review_param, cbus_net, dbg)
     label = label .. " @ " .. when
   end
 
-  safeSetUserParam(cbus_net, review_param, label, dbg)
+  setIfChanged(cbus_net, review_param, label, dbg)
   debuglog("INCEPTION: review event – " .. label, dbg)
 
   -- When debug is on, log every received event for full visibility.
@@ -916,6 +996,7 @@ function A.ResetDiscovery()
   log("INCEPTION: ResetDiscovery called – will re-discover on next poll.")
   _entityMap = nil
   _entityIds = {}
+  _lastWritten, _lastWrittenAt = {}, {}
 end
 
 -- =============================================================================
@@ -923,7 +1004,8 @@ end
 -- Called on every timer tick by the C-Bus resident script.
 -- =============================================================================
 
-function A.Resident_Poll(config)
+local function _pollOnce(config)
+  _lastReplyId = "none"
   local cfg = config or {}
   local CBUS_NETWORK = cfg.cbus_network or DEFAULT_CBUS_NETWORK
   local dbg = isDebuggingEnabled(CBUS_NETWORK, cfg.debug_param, cfg.debug)
@@ -968,16 +1050,19 @@ function A.Resident_Poll(config)
     }
   end
 
-  -- Live review events — streams security and access events in real time.
-  subscriptions[#subscriptions + 1] = {
-    ID          = "CBUS-Review-Monitor",
-    RequestType = "LiveReviewEvents",
-    InputData   = {
-      referenceId    = _reviewReferenceId,
-      referenceTime  = _reviewReferenceTime,
-      categoryFilter = REVIEW_CATEGORIES,
-    },
-  }
+  -- Live review events — streams security and access events in real time. Left out for a while after a stale reply (see
+  -- _handleReviewEvents) so the long-poll can block on the other subscriptions.
+  if os.time() >= _reviewMuteUntil then
+    subscriptions[#subscriptions + 1] = {
+      ID          = "CBUS-Review-Monitor",
+      RequestType = "LiveReviewEvents",
+      InputData   = {
+        referenceId    = _reviewReferenceId,
+        referenceTime  = _reviewReferenceTime,
+        categoryFilter = REVIEW_CATEGORIES,
+      },
+    }
+  end
 
   -- Activity progress — one subscription per pending arm/disarm activity. An activity that has had no final result for
   -- PENDING_ACTIVITY_TTL seconds is dropped, so a lost progress message cannot add a subscription to every poll forever.
@@ -1014,20 +1099,63 @@ function A.Resident_Poll(config)
     return
   end
 
-  local responseId = tostring(result["ID"] or "")
+  -- One UpdateMonitorRequestResult, or (defensively) an array of them.
+  local results = result
+  if result["ID"] == nil and result[1] ~= nil then results = result else results = { result } end
+  for _, r in ipairs(results) do
+    local responseId = tostring(r["ID"] or "")
+    _lastReplyId = responseId
 
-  if responseId == "CBUS-Review-Monitor" then
-    _handleReviewEvents(result, review_param, CBUS_NETWORK, dbg)
+    if responseId == "CBUS-Review-Monitor" then
+      _handleReviewEvents(r, review_param, CBUS_NETWORK, dbg)
 
-  elseif responseId:find("^CBUS%-Activity%-") then
-    _handleActivityProgress(result, detail_param, CBUS_NETWORK, dbg)
+    elseif responseId:find("^CBUS%-Activity%-") then
+      _handleActivityProgress(r, detail_param, CBUS_NETWORK, dbg)
 
-  elseif result["Result"] and result["Result"]["stateData"] then
-    _handleEntityStates(result, CBUS_NETWORK, dbg)
+    elseif r["Result"] and r["Result"]["stateData"] then
+      _handleEntityStates(r, CBUS_NETWORK, dbg)
 
-  else
-    debuglog("INCEPTION: unhandled response ID: " .. responseId, dbg)
+    else
+      debuglog("INCEPTION: unhandled response ID: " .. responseId, dbg)
+    end
   end
+end
+
+-- Seconds as a fraction where the platform allows it (socket.gettime), otherwise whole seconds.
+local function now()
+  local ok, sock = pcall(require, "socket")
+  if ok and type(sock) == "table" and sock.gettime then return sock.gettime() end
+  return os.time()
+end
+
+-- Sleeps for secs seconds using whichever sleep the platform offers; does nothing if none is available.
+local function pause(secs)
+  if secs <= 0 then return end
+  local ok, sock = pcall(require, "socket")
+  if ok and type(sock) == "table" and sock.sleep then sock.sleep(secs) return end
+  if type(os.sleep) == "function" then os.sleep(secs) return end
+  if type(sleep) == "function" then sleep(secs) end
+end
+
+-- Runs one poll cycle. A cycle that finishes in less than MIN_CYCLE_SECS (a backoff skip, an immediate reply, an error) is padded to
+-- that length. The resident script is re-run as soon as it returns, so without this any quick return becomes a busy loop.
+function A.Resident_Poll(config)
+  local started = now()
+  local ok, err = pcall(_pollOnce, config)
+  if not ok then log("INCEPTION: poll error – " .. tostring(err)) end
+  local took = now() - started
+  if took < MIN_CYCLE_SECS then
+    _fastCount = _fastCount + 1
+    -- A healthy long-poll blocks. Many instant replies in a row mean something is repeating: say which subscription answered.
+    if _fastCount >= 20 and os.time() - _fastLoggedAt > REWRITE_AFTER_SECS then
+      _fastLoggedAt = os.time()
+      log("INCEPTION: " .. _fastCount .. " polls in a row returned at once (last answer: " .. tostring(_lastReplyId)
+          .. "). The poll is being slowed to one per " .. MIN_CYCLE_SECS .. " s.")
+    end
+  else
+    _fastCount = 0
+  end
+  pause(MIN_CYCLE_SECS - took)
 end
 
 -- Return the module as well as registering the global, so BOTH styles work:

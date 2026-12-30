@@ -22,6 +22,7 @@ No cloud connection is required.
 - Controls doors (lock, unlock, open, timed unlock, lockout and more) and outputs (on, off, toggle, pulse).
 - Discovers entities by name at startup, so no GUIDs are needed in your configuration.
 - Backs off exponentially (30 s, 60 s, 120 s, then 300 s) when Inception is unreachable.
+- Never runs faster than one request a second, even if the server answers at once, and writes a value to C-Bus only when it changes.
 
 ## How it works
 

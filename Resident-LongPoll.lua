@@ -1,6 +1,6 @@
 --[[
   Resident Polling Script for Inner Range Inception Security & Access Control
-  Script Type: Resident Script (Sleep interval: 0 or 1 second — uses HTTP long-polling)
+  Script Type: Resident Script (Sleep interval: 0 or 1 second — uses HTTP long-polling; the library paces itself to one cycle a second at most)
   Description: Continuously monitors Inception state updates (areas, doors, inputs, outputs),
                live review events, and activity progress, synchronizing them with C-Bus User Parameters.
 
