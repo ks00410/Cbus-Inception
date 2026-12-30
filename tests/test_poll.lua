@@ -1,4 +1,4 @@
--- Offline test for inception.lua 1.2.0: the review monitor must not turn the poll into a busy loop.
+-- Offline test for inception.lua 1.3.0: the review reference follows the documented API (ID + ReferenceTime), no pause or loop.
 -- Run from the repo root: luajit tests/test_poll.lua
 package.path = "./?.lua;" .. package.path
 local params, logs, sets, sleeps, posts = {}, {}, 0, {}, {}
@@ -43,56 +43,59 @@ local function check(c, m) if not c then fails = fails + 1; print("FAIL: " .. m)
 local cfg = { monitor = { areas = { { name = "House", param = "alarmstate" } }, doors = {}, inputs = {}, outputs = {} } }
 
 local function hasReview(payload) for _, s in ipairs(payload) do if s.ID == "CBUS-Review-Monitor" then return s end end end
-local EV = { Id = "e1", Description = "Door Locked", When = "2026-12-30T13:46:57", ReferenceTime = "639000000000000001", Who = "" }
+local function lastReview() return hasReview(posts[#posts].body.__payload) end
+-- Events as Inception sends them: the id field is "ID" (Inner Range's Postman example reads lastMsg.ID), ReferenceTime is a string.
+local function ev(id, desc, t) return { ID = id, Description = desc, When = "2026-12-31T10:00:0" .. id, ReferenceTime = t, Who = "" } end
+local E1 = ev("1", "Door Locked",   "639000000000000001")
+local E2 = ev("2", "Door Unlocked", "639000000000000005")
+local E3 = ev("3", "Door Opened",   "639000000000000009")
 
--- 1. normal long poll: an empty reply writes nothing and sends the review subscription
+-- 1. a fresh subscription sends empty reference tokens
 mode = "empty"; A.Resident_Poll(cfg)
-check(hasReview(posts[#posts].body.__payload) ~= nil, "review subscription is sent on a normal poll")
+local r = lastReview()
+check(r ~= nil and r.InputData.referenceId == "" and r.InputData.referenceTime == "", "first review request has empty references")
 
--- 2. the first review event is accepted and written once
-mode = "review"
-reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { EV } } end
-sets = 0; A.Resident_Poll(cfg)
-check(params.last_alarm_event and params.last_alarm_event:find("Door Locked", 1, true), "first review event is written")
-
--- 3. the server keeps answering at once with the same event (the spin): nothing more is written, the review subscription is dropped
-sets = 0; logs = {}
+-- 2. the newest event is written and BOTH reference tokens are sent back exactly as received (the 1.2.0 bug: referenceId stayed empty)
+mode = "review"; reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { E1, E2 } } end
 A.Resident_Poll(cfg)
-check(sets == 0, "an event already sent is not written again (" .. sets .. " writes)")
-check(#logs == 1 and logs[1]:find("already sent", 1, true), "the stale reply is logged once")
-A.Resident_Poll(cfg); A.Resident_Poll(cfg)
-check(#logs == 1, "repeats are not logged again (" .. #logs .. " lines)")
-check(hasReview(posts[#posts].body.__payload) == nil, "the review subscription is left out while muted")
+check(params.last_alarm_event and params.last_alarm_event:find("Door Unlocked", 1, true), "newest (last) event is written")
+mode = "empty"; A.Resident_Poll(cfg)
+r = lastReview()
+check(r.InputData.referenceId == "2", "referenceId is the newest event's ID (" .. tostring(r.InputData.referenceId) .. ")")
+check(r.InputData.referenceTime == "639000000000000005", "referenceTime is sent back unchanged (" .. tostring(r.InputData.referenceTime) .. ")")
 
--- 4. every cycle is padded to MIN_CYCLE_SECS when the reply is instant (no sleep function reports the real wait; the pad is 1 s)
+-- 3. the review subscription is never paused, and no "already sent" line is logged
+for _ = 1, 5 do A.Resident_Poll(cfg) end
+check(lastReview() ~= nil, "the review subscription is in every request")
+local noise = 0; for _, l in ipairs(logs) do if l:find("already sent", 1, true) then noise = noise + 1 end end
+check(noise == 0, "no 'already sent' log lines")
+
+-- 4. the same event again (if a server ever repeats it) writes nothing
+mode = "review"; reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { E2 } } end
+sets = 0; A.Resident_Poll(cfg)
+check(sets == 0, "a repeated event writes nothing (" .. sets .. ")")
+
+-- 5. a newer event is written and becomes the reference
+reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { E3 } } end
+A.Resident_Poll(cfg)
+check(params.last_alarm_event:find("Door Opened", 1, true) ~= nil, "a newer event is written")
+mode = "empty"; A.Resident_Poll(cfg)
+check(lastReview().InputData.referenceId == "3", "reference moves to the newer event")
+
+-- 6. an event without ID or ReferenceTime is reported once, not looped on silently
+package.loaded["inception"] = nil
+A = dofile("inception.lua"); logs = {}
+mode = "empty"; A.Resident_Poll(cfg)
+mode = "review"; reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { { Description = "x" } } } end
+A.Resident_Poll(cfg); A.Resident_Poll(cfg)
+local warn = 0; for _, l in ipairs(logs) do if l:find("no ID or ReferenceTime", 1, true) then warn = warn + 1 end end
+check(warn == 1, "a review event without reference fields is logged once (" .. warn .. ")")
+
+-- 7. a fast cycle is still padded to about 1 s (safety net, not the fix)
 sleeps = {}; A.Resident_Poll(cfg)
 check(#sleeps == 1 and sleeps[1] > 0.5 and sleeps[1] <= 1, "a fast cycle is padded to about 1 s (" .. tostring(sleeps[1]) .. ")")
 
--- 5. reply order: the newest event is chosen by tick, not by position
-local mutedPast = false
-mode = "review"
-local older = { Id = "e0", Description = "Door Unlocked", When = "t0", ReferenceTime = "639000000000000000" }
-local newer = { Id = "e2", Description = "Door Opened", When = "t2", ReferenceTime = "639000000000000009" }
-reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { newer, older } } end
--- unmute by loading a fresh copy of the library state
-package.loaded["inception"] = nil
-A = dofile("inception.lua")
-params = {}; mode = "empty"; A.Resident_Poll(cfg)
-mode = "review"; reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { newer, older } } end
-A.Resident_Poll(cfg)
-check(params.last_alarm_event and params.last_alarm_event:find("Door Opened", 1, true), "newest event wins even when listed first")
-
--- 6. a genuinely newer event after that is written
-local newest = { Id = "e3", Description = "Door Closed", When = "t3", ReferenceTime = "639000000000000020" }
-package.loaded["inception"] = nil
-A = dofile("inception.lua")
-mode = "review"; reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { older } } end
-A.Resident_Poll(cfg)  -- accepted as first
-reply = function(p) return { ID = "CBUS-Review-Monitor", Result = { newest } } end
-A.Resident_Poll(cfg)
-check(params.last_alarm_event:find("Door Closed", 1, true) ~= nil, "a newer event is accepted")
-
--- 7. entity state replies write only on change
+-- 8. entity state replies write only on change
 package.loaded["inception"] = nil
 A = dofile("inception.lua")
 local state = 1
@@ -104,7 +107,7 @@ check(first >= 1 and sets == 0, "an unchanged area state is not written again ("
 state = 2; sets = 0; A.Resident_Poll(cfg)
 check(sets == 1, "a changed area state is written (" .. sets .. ")")
 
--- 8. an error in the poll is caught and logged, and the cycle is still padded
+-- 9. an error in the poll is caught and logged, and the cycle is still padded
 package.preload["socket.http"] = function() return { request = function() error("boom") end, TIMEOUT = 0 } end
 package.loaded["socket.http"] = nil
 package.loaded["inception"] = nil

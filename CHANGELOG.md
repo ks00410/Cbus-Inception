@@ -3,6 +3,18 @@
 All notable changes to this project will be documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), following [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-31
+### Fixed
+- **Root cause of the review-monitor loop.** The library read a review event's id as `Id`, but Inception sends `ID` (Inner Range's own Postman collection reads `lastMsg.ID`; the field list on the API page says `Id`). `referenceId` was therefore always sent empty. The API uses an event as the reference only when both `referenceId` and `referenceTime` are valid, so it answered every poll at once with the newest event. That was the 1.1.x CPU loop, and in 1.2.0 it showed as "review monitor returned only events it had already sent - pausing it for 30 s".
+- The id is read as `ID` (or `Id`), and `ReferenceTime` is sent back exactly as received, as the API page and the Postman example do.
+### Removed
+- The 1.2.0 workarounds: the tick-count comparison, the 30-second pause of the review subscription and its log line. The review feed is never paused now.
+### Kept
+- The 1-second minimum poll cycle and the change-only writes, as a safety net. With correct references the server holds each request until something changes, so neither should normally act.
+- A review event without `ID` or `ReferenceTime` is logged once, so a firmware change to these fields shows up.
+### Tests
+- `tests/test_poll.lua` rewritten around the documented reference: empty references on a fresh subscription, both tokens sent back unchanged, no pause, a repeated ID writes nothing, a newer event moves the reference, a missing field is logged once. The 1.2.0 library fails at "referenceId is the newest event's ID".
+
 ## [1.2.0] - 2026-12-30
 ### Fixed
 - A poll loop that never waited. The live review monitor answered at once with an event it had already sent, so the resident script ran back to back: about a quarter of the controller's CPU, a new TCP connection per request, and `last_alarm_event` rewritten every second with the same text. Nothing was logged, because every reply counted as a success.

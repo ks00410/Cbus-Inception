@@ -1,9 +1,15 @@
 -- =============================================================================
 -- inception.lua
--- VERSION: 1.2.0 (2026-12-30)
+-- VERSION: 1.3.0 (2026-12-31)
 -- Integrates the Inner Range Inception alarm system with C-Bus.
 --
 -- CHANGELOG:
+--   v1.3.0 (2026-12-31): ROOT CAUSE of the review-monitor loop: the library read the event id as "Id", but Inception sends "ID"
+--                        (Inner Range's Postman example reads lastMsg.ID). referenceId was therefore always empty, and the API needs
+--                        both referenceId and referenceTime to use an event as the reference, so it returned the newest event at once,
+--                        every time. The id is now read as ID (or Id), ReferenceTime is sent back exactly as received, and the 1.2.0
+--                        workarounds are removed: no tick-count comparison, no 30 s pause of the review subscription, no "already
+--                        sent" log line. A repeated event (same ID) writes nothing. A review event missing either field is logged once.
 --   v1.2.0 (2026-12-30): FIX: a poll loop that never waited. The live review monitor kept answering at once with the same event, so
 --                        the resident ran back to back (about 24% of the controller's CPU, and last_alarm_event rewritten every second).
 --                        (1) The newest review event is chosen by its tick time, not by its position in the reply, and the reference
@@ -118,12 +124,9 @@ local REVIEW_CATEGORIES = "Security,Access"
 -- Seconds after which an arm / disarm activity that has received no final result is dropped from the poll subscriptions.
 local PENDING_ACTIVITY_TTL = 300
 
--- A poll that returns in less than this many seconds is padded to this length. The long-poll normally blocks for up to 60 s,
--- so a faster reply only happens when something is repeating.
+-- A poll that returns in less than this many seconds is padded to this length. With correct reference tokens the server holds the
+-- request until something changes, so this only matters if a reply ever repeats; it keeps any such fault from becoming a busy loop.
 local MIN_CYCLE_SECS = 1
-
--- How long the review subscription is left out of the poll after it returns nothing newer than the last event it sent.
-local REVIEW_MUTE_SECS = 30
 
 -- A value written with the change-only helper is written again after this many seconds even if unchanged, so a value that was
 -- cleared or overwritten by something else comes back.
@@ -244,9 +247,8 @@ end
 local _reviewReferenceId   = ""
 local _reviewReferenceTime = ""
 
--- Review subscription is left out of the poll until this os.time() (see REVIEW_MUTE_SECS), and when the stale reply was last logged.
-local _reviewMuteUntil = 0
-local _staleLoggedAt   = 0
+-- Logged once if a review event arrives without the ID / ReferenceTime fields the reference needs.
+local _refWarned = false
 
 -- Fast-reply diagnostic: how many polls in a row came back in under MIN_CYCLE_SECS, which subscription answered last, and when the
 -- warning was last logged.
@@ -653,79 +655,48 @@ local function _handleEntityStates(result, cbus_net, dbg)
   end
 end
 
--- Tick counts (18 digits) are larger than a Lua number can hold exactly, so they are kept and compared as text.
-local function tickText(v)
-  if v == nil then return "" end
-  if type(v) == "number" then return string.format("%.0f", v) end
-  return tostring(v)
-end
-
--- True when tick text a is later than tick text b. Both are plain digit strings; the longer one is the larger number.
-local function tickAfter(a, b)
-  if b == "" then return a ~= "" end
-  if a == "" then return false end
-  if #a ~= #b then return #a > #b end
-  return a > b
-end
-
--- Handles a LiveReviewEvents response — writes the most recent event description
--- to REVIEW_EVENT_PARAM and advances the reference tokens for the next request.
---
--- The newest event is found by its tick time, not by its position in the reply, and the reference only ever moves forward.
--- A reply that holds nothing newer than the reference is "stale" (the server answered at once with an event we already have).
--- It writes nothing, and the review subscription is left out of the poll for REVIEW_MUTE_SECS so the long-poll can block again.
+-- Handles a LiveReviewEvents response: writes the newest event to the review parameter and remembers it as the reference for the
+-- next request, as the Inception API documents (monitor-updates, LiveReviewEvents) and Inner Range's own Postman example does:
+--   referenceId   = the newest event's ID          referenceTime = its ReferenceTime (a string from API protocol version 15)
+-- The server then returns only events newer than that one, or holds the request for up to 60 s.
+-- The event's id field is "ID" in Inner Range's Postman example and "Id" in the field list, so both are read.
 local function _handleReviewEvents(result, review_param, cbus_net, dbg)
   local events = result["Result"]
   if type(events) ~= "table" or #events == 0 then return end
 
-  local latest, latestTick = nil, ""
-  for i = 1, #events do
-    local e = events[i]
-    local tick = tickText(e["ReferenceTime"] ~= nil and e["ReferenceTime"] or e["WhenTicks"])
-    if latest == nil or not tickAfter(latestTick, tick) then
-      latest, latestTick = e, tick
+  -- Events are returned oldest first, so the newest is the last one (as in the Postman example).
+  local latest = events[#events]
+  local id   = latest["ID"] or latest["Id"]
+  local time = latest["ReferenceTime"] or latest["WhenTicks"]
+  if id == nil or time == nil then
+    -- Without both values the server cannot use the event as a reference and will keep returning it.
+    if not _refWarned then
+      _refWarned = true
+      log("INCEPTION: review event has no ID or ReferenceTime – cannot advance the review reference. Fields: "
+          .. table.concat((function() local k = {} for f in pairs(latest) do k[#k + 1] = tostring(f) end table.sort(k) return k end)(), ","))
     end
-  end
-
-  if _reviewReferenceTime ~= "" and not tickAfter(latestTick, _reviewReferenceTime) then
-    _reviewMuteUntil = os.time() + REVIEW_MUTE_SECS
-    if os.time() - _staleLoggedAt > REWRITE_AFTER_SECS then
-      _staleLoggedAt = os.time()
-      log("INCEPTION: review monitor returned only events it had already sent – pausing it for "
-          .. REVIEW_MUTE_SECS .. " s. (Logged once per " .. REWRITE_AFTER_SECS .. " s.)")
-    end
-    debuglog("INCEPTION: stale review reply (" .. #events .. " event(s), newest tick " .. latestTick
-             .. ", reference " .. _reviewReferenceTime .. ")", dbg)
     return
   end
+  id = tostring(id)
+  time = type(time) == "number" and string.format("%.0f", time) or tostring(time)
 
-  -- Advance the reference tokens so the next request only returns newer events.
-  _reviewReferenceId   = latest["Id"] ~= nil and tostring(latest["Id"]) or ""
-  _reviewReferenceTime = latestTick
+  if id == _reviewReferenceId then return end      -- the same event again: nothing to write
+  _reviewReferenceId, _reviewReferenceTime = id, time
 
-  -- Build a readable label from description, who, and timestamp.
   local description = tostring(latest["Description"] or "")
   local when        = tostring(latest["When"]         or "")
   local who         = tostring(latest["Who"]          or "")
-
   local label = description
-  if who ~= "" and who ~= "nil" then
-    label = label .. " (" .. who .. ")"
-  end
-  if when ~= "" and when ~= "nil" then
-    label = label .. " @ " .. when
-  end
+  if who ~= "" and who ~= "nil" then label = label .. " (" .. who .. ")" end
+  if when ~= "" and when ~= "nil" then label = label .. " @ " .. when end
 
   setIfChanged(cbus_net, review_param, label, dbg)
   debuglog("INCEPTION: review event – " .. label, dbg)
 
-  -- When debug is on, log every received event for full visibility.
   if dbg then
     for i = 1, #events do
       local e = events[i]
-      log("INCEPTION: event – " .. tostring(e["Description"])
-          .. " | " .. tostring(e["When"])
-          .. " | who: " .. tostring(e["Who"]))
+      log("INCEPTION: event – " .. tostring(e["Description"]) .. " | " .. tostring(e["When"]) .. " | who: " .. tostring(e["Who"]))
     end
   end
 end
@@ -1050,19 +1021,16 @@ local function _pollOnce(config)
     }
   end
 
-  -- Live review events — streams security and access events in real time. Left out for a while after a stale reply (see
-  -- _handleReviewEvents) so the long-poll can block on the other subscriptions.
-  if os.time() >= _reviewMuteUntil then
-    subscriptions[#subscriptions + 1] = {
-      ID          = "CBUS-Review-Monitor",
-      RequestType = "LiveReviewEvents",
-      InputData   = {
-        referenceId    = _reviewReferenceId,
-        referenceTime  = _reviewReferenceTime,
-        categoryFilter = REVIEW_CATEGORIES,
-      },
-    }
-  end
+  -- Live review events — streams security and access events in real time.
+  subscriptions[#subscriptions + 1] = {
+    ID          = "CBUS-Review-Monitor",
+    RequestType = "LiveReviewEvents",
+    InputData   = {
+      referenceId    = _reviewReferenceId,
+      referenceTime  = _reviewReferenceTime,
+      categoryFilter = REVIEW_CATEGORIES,
+    },
+  }
 
   -- Activity progress — one subscription per pending arm/disarm activity. An activity that has had no final result for
   -- PENDING_ACTIVITY_TTL seconds is dropped, so a lost progress message cannot add a subscription to every poll forever.
